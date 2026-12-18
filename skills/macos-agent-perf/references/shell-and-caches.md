@@ -12,8 +12,8 @@ Every interactive shell or terminal tab an agent spawns pays startup latency. Co
   ```bash
   zsh -dfi -c 'zmodload zsh/zprof; [[ -r ~/.zshenv ]] && source ~/.zshenv; [[ -r ~/.zshrc ]] && source ~/.zshrc; zprof | head -n 20'
   ```
-- **`fish`:** `fish --profile-startup /tmp/fish.prof -i -c exit && sort -nk2 /tmp/fish.prof | tail -n 20 && rm -f /tmp/fish.prof`
-- **`bash`:** `PS4='+ $(date "+%s.%N") ' bash -x -i -c exit 2>&1 | head -n 40` (or inspect `.bashrc`/`.bash_profile` for slow subshells).
+- **`fish`:** `PROF=$(mktemp) && fish --profile-startup "$PROF" -i -c exit && sort -nk2 "$PROF" | tail -n 20; rm -f "$PROF"`
+- **`bash`:** `PS4='+ $(perl -MTime::HiRes=time -e "printf \"%.3f\", time") ' bash -x -i -c exit 2>&1 | head -n 40` (uses `perl` instead of `date +%N` for portability across older macOS releases).
 
 ### Common culprits and fixes
 
@@ -43,6 +43,7 @@ export NVM_DIR="$HOME/.nvm"
   done
   dir=$installed[1]
   [[ -n $dir && -x $dir/bin/node ]] && path=("$dir/bin" "${(@)path:#$dir/bin}")
+  return 0
 }
 ```
 
@@ -65,7 +66,7 @@ Run only commands for ecosystems actually present and large in `baseline.sh --ca
 | Ecosystem | Safe command | Notes |
 |---|---|---|
 | `uv` | `uv cache prune` | Keeps active APFS clonefile-linked entries; often drops 1M+ stale files. |
-| `pip` / `poetry` | `pip cache purge` / `poetry cache clear --all .` | Safe re-downloadable wheels. |
+| `pip` / `poetry` | `pip cache purge` / `poetry cache clear . --all -n` | Safe re-downloadable wheels (`-n` avoids interactive prompts). |
 | `npm` / `pnpm` / `yarn` / `bun` | `npm cache clean --force`, `pnpm store prune`, `yarn cache clean`, `bun pm cache rm` | Leave `~/.npm/_npx` unless approved; report its size. |
 | `Homebrew` | `brew cleanup --prune=14` | Drops old downloads while keeping recent versions. |
 | `Go` | `go clean -cache` | Add `-modcache` only with approval (forces re-download of all modules). |

@@ -4,11 +4,11 @@ Use in Phase 3 to stop parallel coding agents from thrashing CPU cores, spawning
 
 ## Why metering heavy jobs makes parallel agents faster
 
-Light agent work — reading, editing, search, `git`, LLM streaming, and targeted single-file tests — runs uncapped (10–12+ agents in parallel). Metering *only* full multi-core test suites, builds, and container runs keeps performance cores saturated without thrashing: when 5 agents launch parallel test suites at once on 8 P-cores, 20+ workers fight over cache, disk/DB `fsync`, and laptop thermals so all 5 finish late together. Running 2–3 heavy jobs at a time lets the first agents finish at full speed and return to thinking/editing while the rest take their slots — improving both completed tasks/hour and time-to-first-result. The timeout and process-group reaper also stop cancelled runs from leaving zombie workers behind.
+Light agent work — reading, editing, search, `git`, LLM streaming, and targeted single-file tests — runs uncapped (10–12+ agents in parallel). Metering *only* full multi-core test suites, builds, and container runs keeps performance cores saturated without thrashing: when 5 agents launch parallel test suites at once on 8 P-cores, 20+ workers fight over cache, disk/DB `fsync`, and laptop thermals so all 5 finish late together. Running 2–3 heavy jobs at a time lets the first agents finish at full speed and return to thinking/editing while the rest take their slots — improving both completed tasks/hour and time-to-first-result. The timeout and process-group reaper also help prevent cancelled runs from leaving zombie workers behind.
 
 ## Core-aware defaults (`agent-run`, optional)
 
-[agent-run](../scripts/agent-run) reads `hw.perflevel0.physicalcpu` (falling back to `os.cpu_count()`) and `pmset -g batt` to pick default slots automatically when `--slots` and `AGENT_RUN_SLOTS` are unset:
+[agent-run](../scripts/agent-run) reads `hw.perflevel0.physicalcpu` (falling back to `hw.physicalcpu`, then `os.cpu_count()`) and `pmset -g batt` to pick default slots automatically when `--slots` and `AGENT_RUN_SLOTS` are unset:
 
 | P-cores (`perflevel0`) | AC default slots | Battery default slots | Suggested per-job workers (AC / battery) |
 |---|---:|---:|---|
@@ -39,18 +39,23 @@ On a compact 14" laptop (or while rendering 3D/video), drop one slot via `AGENT_
 3. Run an isolated smoke test (using a temporary `AGENT_RUN_DIR` so active user slots are untouched):
 
 ```bash
-TEST_DIR=$(mktemp -d)
+TEST_DIR=$(mktemp -d) || exit 1
 AGENT_RUN_DIR="$TEST_DIR" agent-run -- python3 -c "import sys; sys.exit(0)"
 AGENT_RUN_DIR="$TEST_DIR" agent-run --timeout 1 --grace 0.5 -- \
   python3 -c "import signal, subprocess, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); p=subprocess.Popen(['python3','-c','import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)']); print(p.pid, flush=True); time.sleep(60)" \
   > "$TEST_DIR/gc.pid"; rc=$?; sleep 0.2
-kill -0 "$(cat "$TEST_DIR/gc.pid")" 2>/dev/null && echo "FAIL: grandchild alive" || echo "OK: rc=$rc grandchild reaped"
+[ -s "$TEST_DIR/gc.pid" ] && ! kill -0 "$(cat "$TEST_DIR/gc.pid")" 2>/dev/null && echo "OK: rc=$rc grandchild reaped" || echo "FAIL: grandchild check"
 AGENT_RUN_DIR="$TEST_DIR" agent-run --slots 1 -- sleep 2 &
-HOLD=$!; sleep 0.3
+HOLD=$!
+for _ in $(seq 1 40); do [ -s "$TEST_DIR/slot-1.lock" ] && break; sleep 0.05; done
 AGENT_RUN_DIR="$TEST_DIR" agent-run --slots 1 --no-wait -- true; echo "no-wait rc=$? (expect 75)"
 wait "$HOLD"
-mkdir -p "$TEST_DIR/slot-99.lock" && echo '{"pid":999999}' > "$TEST_DIR/slot-99.lock/owner.json"
-AGENT_RUN_DIR="$TEST_DIR" agent-run --reap
+# Kernel flock releases immediately if agent-run itself is SIGKILLed:
+AGENT_RUN_DIR="$TEST_DIR" agent-run --slots 1 -- sleep 2 &
+KP=$!
+for _ in $(seq 1 40); do [ -s "$TEST_DIR/slot-1.lock" ] && break; sleep 0.05; done
+kill -9 "$KP"; wait "$KP" 2>/dev/null || true
+AGENT_RUN_DIR="$TEST_DIR" agent-run --slots 1 --no-wait -- true && echo "OK: slot freed after SIGKILL"
 rm -rf "$TEST_DIR"
 ```
 
@@ -59,7 +64,7 @@ rm -rf "$TEST_DIR"
 Keep the rule to one line to minimize always-on context load; tailor the example runner and worker cap to the user's stack and P-core count:
 
 ```markdown
-- Wrap heavy local commands (full test suites, builds, container runs) in `agent-run -- ...` (`~/.local/bin/agent-run`) to cap concurrency (auto-scaled to AC/battery), enforce a 30-minute timeout, and clean up child process groups. Cap parallel test workers (e.g., 4 on AC, 3 on battery).
+- Wrap heavy finite local commands (full test suites, builds) in `agent-run -- ...` (`~/.local/bin/agent-run`) to cap concurrency (auto-scaled to AC/battery), enforce a 30-minute timeout, and clean up child process groups. Skip long-running dev servers, detached containers (`docker compose up -d`), and stateful DB migrations. Cap parallel test workers (e.g., 4 on AC, 3 on battery).
 ```
 
 Back up existing files and write only to harnesses the user actually uses:
@@ -75,10 +80,10 @@ Back up existing files and write only to harnesses the user actually uses:
 
 ### Detached-daemon caveat (`setsid`)
 
-`agent-run` signals the child's session/process group via `os.killpg`. Daemons that call `setsid()` — notably `pg_ctl start` — detach into a new session and survive `killpg`. Prefer:
+`agent-run` uses kernel `flock` locks (released automatically even on `SIGKILL`) and signals the child's session/process group via `os.killpg`. If `agent-run` itself is killed with `SIGKILL`, the child continues running in its own session. Daemons that call `setsid()` — notably `pg_ctl start` — also detach into a new session and survive `killpg`. Prefer:
 
 1. Running the DB in the foreground (`postgres -D ...`) inside the test runner's process group.
-2. Keeping a single shared local Postgres cluster and creating per-run/per-worker databases via `CREATE DATABASE ... TEMPLATE` (with `fsync=off`, `synchronous_commit=off`, `full_page_writes=off` for throwaway test DBs) — eliminating repeated `initdb` + migration overhead across parallel agents.
+2. Keeping a **dedicated throwaway test-only** Postgres cluster and creating per-run/per-worker databases via `CREATE DATABASE ... TEMPLATE` — eliminating repeated `initdb` + migration overhead across parallel agents. Only set cluster-wide `fsync=off` and `full_page_writes=off` on a dedicated throwaway cluster (a crash can corrupt every database in the cluster); on a cluster that also holds real dev data, use at most per-database/per-session `synchronous_commit=off`.
 
 ## Deduplicate overlapping MCPs and prune session logs
 

@@ -11,16 +11,16 @@ Phased workflow for recovering a slow Mac and keeping it fast under parallel cod
 
 - **Measure before, verify live after.** Capture a **baseline** with [baseline.sh](scripts/baseline.sh) before changing anything and re-run identical checks after each phase. Separate measured deltas from estimates and untouched hardware ceilings.
 - **Bleed before bloat, stop before delete.** Halt active CPU, disk-write, swap, and battery **bleed** non-destructively before reclaiming cold disk or removing files.
-- **Stage the rollback log outside `/tmp`.** macOS clears `/tmp` on reboot. Save every snapshot, backup, container restart policy, plist copy, and removal log under `~/.cache/macos-agent-perf/<YYYYMMDD-HHMMSS>/` (or an explicit persistent scratch directory).
-- **Hold a gate before destructive or stateful changes.** Present exact counts, byte sizes, and preserved exclusions before deleting images, volumes, worktrees, snapshots, simulator runtimes, installers, caches with user data, or disabling LaunchAgents/MCPs/plugins.
-- **Preserve user state and tracked repository files.** Keep dirty/unmerged git worktrees, live databases, and tracked configs intact; place personal caps in local overrides excluded via `.git/info/exclude`.
+- **Stage the rollback log outside `/tmp` with `0700` permissions.** macOS clears `/tmp` on reboot, and backups may hold tokens or file paths. Create `LOG="$HOME/.cache/macos-agent-perf/$(date +%Y%m%d-%H%M%S)"` with `mkdir -m 0700 -p "$LOG"` and `umask 077` (or an explicit persistent `0700` scratch directory). Save every snapshot, backup, container restart policy, plist copy, and removal log there, and remind the user to delete `$LOG` once verified after reboot.
+- **Hold a gate before every mutating phase.** Present exact counts, byte sizes, and preserved exclusions before deleting images, volumes, worktrees, snapshots, simulator runtimes, installers, home-directory Node files, truncating diagnostic DB logs, editing dotfiles/runtime configs, or disabling LaunchAgents/MCPs/plugins.
+- **Preserve application data and tracked repository files.** Keep dirty/unmerged git worktrees (plus non-rebuildable gitignored files like `.env` or local SQLite DBs), live application databases, and tracked configs intact; place personal caps in local overrides excluded via `.git/info/exclude`.
 - **Redact before reporting.** Replace tokens, emails, env secrets, and private repo contents with `<REDACTED>`.
 
 ## Phase 0: Baseline and triage (read-only)
 
 1. Create the persistent **rollback log** directory.
 2. **Detect the user's stack** from the environment (confirm briefly if unclear): shell, container runtime, languages/package managers, actual code roots (e.g., `~/Dev`, `~/Developer`, `~/Projects`, `~/Code`, `~/src`, `~/workspace`), editors and agent harnesses, and primary heavy workloads.
-3. Run [baseline.sh](scripts/baseline.sh) (`bash scripts/baseline.sh [active_repo_paths ...]`) and tee output to the rollback directory. Add `--caches` on a second pass when `disk0` I/O is calm (`< 20 MB/s`) to avoid thrashing a busy SSD with large directory walks.
+3. Run [baseline.sh](scripts/baseline.sh) (`bash scripts/baseline.sh [active_repo_paths ...]`) and save output to `"$LOG/baseline-before.txt"` (confirm `=== END ===` is the final line so `tee` or an unreadable directory cannot mask a truncated run). Add `--caches` on a second pass when `disk0` I/O is calm (`< 20 MB/s`).
 4. Inspect active **bleed** first:
    - **Battery:** If draining hard at low charge, tell the user to plug in immediately before running anything heavy.
    - **Write amplification:** If live `disk0` rows (rows 2–3 of `iostat`, not row 1) exceed `20 MB/s` while idle, re-stat the container VM disk (`du -sh`) 2–5 minutes later to quantify growth rate (GB/min).
@@ -44,9 +44,9 @@ Execute zero deletions in this phase.
 
 **Done when:** Active CPU, disk-write, and battery bleed are verified flat, the rollback log records every stopped service and original restart policy, zero files were deleted, and any required reboot has been re-baselined.
 
-## Phase 2: Reclaim and leash (safe, reversible)
+## Phase 2: Reclaim and leash (gated)
 
-Load only the references matching the user's stack and Phase 0 findings. Back up every edited dotfile, plist, or runtime config to the **rollback log** first. Run branches with disjoint targets in parallel when the harness supports subagents; verify each branch live on completion.
+List the exact Phase 2 actions you plan to run (config/dotfile edits, build/package cache prunes, home-directory removals, and any diagnostic DB log truncation) and **wait for user approval** before mutating anything. Load only the references matching the user's stack and Phase 0 findings. Back up every edited dotfile, plist, or runtime config to `"$LOG"` first. Run approved branches with disjoint targets in parallel when the harness supports subagents; verify each branch live on completion.
 
 - **Containers, VM tuning, uncapped logs, emulation, or observability stacks** → [docker-and-volumes.md](references/docker-and-volumes.md). Return the runtime to its desired idle state afterward.
 - **Startup bloat, `brew services`, LSPs, headless browsers, or local LLM runtimes** → [startup-and-processes.md](references/startup-and-processes.md).
@@ -71,7 +71,7 @@ Present every candidate as a numbered, opt-in list showing exact count, size, an
 
 ## Phase 4: Final scorecard and plain-terms report
 
-Re-run [baseline.sh](scripts/baseline.sh) (`bash scripts/baseline.sh [active_repo_paths ...]`). If `fseventsd` is briefly high on CPU right after deleting millions of files, confirm its **RSS stays flat** and note the transient flush.
+Re-run [baseline.sh](scripts/baseline.sh) (`bash scripts/baseline.sh [active_repo_paths ...]`) and confirm `=== END ===` appears. If `fseventsd` is briefly high on CPU right after deleting millions of files, confirm its **RSS stays flat** and note the transient flush.
 
 Deliver four sections:
 
@@ -94,6 +94,6 @@ Deliver four sections:
 
 2. **Plain-terms impact** — map deltas directly to the user's workload (terminals & Git, parallel subagents, local test suites, containers, unified-memory apps, battery/fans/disk).
 3. **Honest ceiling and caveats** — distinguish measured gains from estimates, state what remains bound by the healthy hardware ceiling (cloud API token speed, single uncontested GPU render or build), and list preserved ambiguous items plus one-time manual actions (such as Spotlight Search Privacy UI or Login Items settings).
-4. **On-demand commands and rollback pointer** — exact start/stop commands for any leashed stack and the path to the persistent **rollback log** directory.
+4. **On-demand commands and rollback pointer** — exact start/stop commands for any leashed stack, the path to `"$LOG"`, and a reminder to delete `"$LOG"` once everything looks good (it may contain backed-up dotfiles/MCP configs with tokens).
 
 **Done when:** Every number in the scorecard traces to live session output, measured and estimated gains are separated, and the user has exact rollback and manual follow-up instructions.

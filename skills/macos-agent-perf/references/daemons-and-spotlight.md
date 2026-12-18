@@ -4,22 +4,25 @@ Use when the baseline flags a high-CPU or high-memory system daemon, missing dis
 
 ## Capture volatile evidence before rebooting
 
-A reboot clears a leaking daemon's heap, stack, and swap. Save diagnostics under `$LOG` *before* stopping workloads or rebooting (confirm before using `sudo`; macOS lacks GNU `timeout` by default, so bound `fs_usage` with a background sleep/kill).
+A reboot clears a leaking daemon's heap, stack, and swap. Save diagnostics under `$LOG` *before* stopping workloads or rebooting (confirm before using `sudo`).
 
 ```bash
+: "${LOG:?set LOG first}"
 DAEMON="fseventsd" # Replace with the flagged daemon (e.g., mds_stores, backupd, WindowServer, bird, distnoted)
 PID=$(pgrep -x "$DAEMON" | head -n 1)
+[ -n "$PID" ] || { echo "daemon not running: $DAEMON" >&2; exit 1; }
 BIN=$(ps -p "$PID" -o comm=)
 sw_vers > "$LOG/daemon-meta.txt"
 what "$BIN" >> "$LOG/daemon-meta.txt" 2>/dev/null || true
 
+sudo -v # Refresh credentials upfront (non-interactive shells cannot prompt once running)
 sudo footprint "$PID" > "$LOG/daemon-footprint.txt"
 sudo lsof -p "$PID" > "$LOG/daemon-lsof.txt"
 sudo sample "$PID" 10 -file "$LOG/daemon-sample.txt"
-sudo powermetrics --samplers cpu_power,gpu_power,ane_power,thermal -i 2000 -n 3 > "$LOG/powermetrics.txt"
-
-sudo fs_usage -w -f filesys > "$LOG/fs-usage.txt" 2>&1 &
-FSU_PID=$!; sleep 10; sudo kill -INT "$FSU_PID" 2>/dev/null || true; wait "$FSU_PID" 2>/dev/null || true
+SAMPLERS="cpu_power,gpu_power,thermal"
+[ "$(uname -m)" = "arm64" ] && SAMPLERS="$SAMPLERS,ane_power"
+sudo powermetrics --samplers "$SAMPLERS" -i 2000 -n 3 > "$LOG/powermetrics.txt"
+sudo fs_usage -t 10 -w -f filesys > "$LOG/fs-usage.txt" 2>&1 || true
 ```
 
 How to read it:

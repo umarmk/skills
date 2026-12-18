@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""Run a heavy local command under a concurrency semaphore, timeout, and process group.
+"""Run a heavy local command under a concurrency slot, timeout, and process group.
 
-Prevents parallel agents/worktrees from piling up unbounded builds/tests or leaving
-orphaned worker/database child processes behind on timeout or cancellation.
+Uses kernel-managed fcntl.flock() locks on persistent slot files so locks are
+released automatically if the wrapper exits or receives SIGKILL (no stale lock
+files or reap races). Note: if the wrapper itself is killed with SIGKILL, the
+child continues running in its own session.
 """
 
 from __future__ import annotations
 
 import argparse
 import errno
+import fcntl
 import json
+import math
 import os
-import shutil
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-SLOT_ROOT = Path(os.environ.get("AGENT_RUN_DIR", Path.home() / ".cache" / "agent-run" / "slots"))
+SLOT_ROOT = Path(os.environ.get("AGENT_RUN_DIR") or (Path.home() / ".cache" / "agent-run" / "slots"))
+OPEN_FLAGS = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 def on_battery() -> bool:
@@ -43,7 +47,7 @@ def performance_cores() -> int:
 
 def default_slots(p_cores: int | None = None, battery: bool | None = None) -> int:
     env = os.environ.get("AGENT_RUN_SLOTS")
-    if env is not None:
+    if env:
         try:
             return max(1, int(env))
         except ValueError as exc:
@@ -63,78 +67,121 @@ def default_slots(p_cores: int | None = None, battery: bool | None = None) -> in
     return min(3, max(1, ac - 1)) if batt else ac
 
 
-def pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+def ensure_slot_root() -> None:
+    existed = SLOT_ROOT.exists()
+    SLOT_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not existed:
+        try:
+            os.chmod(SLOT_ROOT, 0o700)
+        except OSError:
+            pass
 
 
-def read_owner(slot_dir: Path) -> dict | None:
-    meta = slot_dir / "owner.json"
-    if not meta.exists():
-        return None
+def write_owner(fd: int, cmd: list[str]) -> None:
+    meta = {
+        "pid": os.getpid(),
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "cmd": os.path.basename(cmd[0]) if cmd else "?",
+    }
+    payload = json.dumps(meta).encode("utf-8")
+    os.ftruncate(fd, 0)
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.write(fd, payload)
+
+
+def read_owner(fd: int) -> dict:
     try:
-        return json.loads(meta.read_text())
+        os.lseek(fd, 0, os.SEEK_SET)
+        data = os.read(fd, 4096)
+        return json.loads(data.decode("utf-8")) if data else {}
     except Exception:
-        return None
+        return {}
 
 
-def reap_stale() -> list[str]:
-    if not SLOT_ROOT.exists():
-        return []
-    reaped: list[str] = []
-    for entry in sorted(SLOT_ROOT.iterdir()):
-        if not entry.is_dir() or not entry.name.startswith("slot-") or not entry.name.endswith(".lock"):
-            continue
-        owner = read_owner(entry)
-        age = time.time() - entry.stat().st_mtime
-        if owner is None:
-            # Give a newly created lock 2s to finish writing owner.json.
-            if age > 2.0:
-                shutil.rmtree(entry, ignore_errors=True)
-                reaped.append(f"{entry.name} (no metadata, age {age:.0f}s)")
-            continue
-        pid = int(owner.get("pid", 0))
-        if not pid_alive(pid):
-            shutil.rmtree(entry, ignore_errors=True)
-            reaped.append(f"{entry.name} (dead pid {pid})")
-    return reaped
+def release_slot(fd: int) -> None:
+    try:
+        os.ftruncate(fd, 0)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 
-def acquire_slot(slots: int, cmd: list[str], wait_timeout: float, no_wait: bool) -> Path | None:
-    SLOT_ROOT.mkdir(parents=True, exist_ok=True)
+def open_slot_file(path: Path, warned: set[str] | None = None) -> int | None:
+    try:
+        fd = os.open(path, OPEN_FLAGS, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):
+            if warned is None or path.name not in warned:
+                print(f"agent-run: skipping non-regular lock entry {path.name}", file=sys.stderr)
+                if warned is not None:
+                    warned.add(path.name)
+            return None
+        raise
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return fd
+
+
+def acquire_slot(slots: int, cmd: list[str], wait_timeout: float, no_wait: bool) -> int | None:
+    ensure_slot_root()
     deadline = None if wait_timeout <= 0 else time.monotonic() + wait_timeout
-    while True:
-        reap_stale()
-        for i in range(1, slots + 1):
-            candidate = SLOT_ROOT / f"slot-{i}.lock"
+    announced = False
+    warned: set[str] = set()
+
+    # Single-slot unbounded wait can block directly in flock() with zero polling.
+    if slots == 1 and not no_wait and deadline is None:
+        fd = open_slot_file(SLOT_ROOT / "slot-1.lock")
+        if fd is None:
+            raise SystemExit("agent-run: cannot open slot-1.lock as a regular file")
+        locked = False
+        try:
             try:
-                os.mkdir(candidate)
-            except FileExistsError:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("agent-run: waiting for a slot (1/1 busy)...", file=sys.stderr, flush=True)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+            write_owner(fd, cmd)
+            return fd
+        except BaseException:
+            release_slot(fd) if locked else os.close(fd)
+            raise
+
+    while True:
+        opened_any = False
+        for i in range(1, slots + 1):
+            fd = open_slot_file(SLOT_ROOT / f"slot-{i}.lock", warned)
+            if fd is None:
                 continue
-            except OSError as exc:
-                if exc.errno == errno.EEXIST:
-                    continue
+            opened_any = True
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            except BaseException:
+                os.close(fd)
                 raise
-            meta = {
-                "pid": os.getpid(),
-                "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                "cwd": os.getcwd(),
-                "cmd": " ".join(cmd)[:300],
-            }
-            tmp = candidate / "owner.json.tmp"
-            tmp.write_text(json.dumps(meta))
-            os.replace(tmp, candidate / "owner.json")
-            return candidate
+            try:
+                write_owner(fd, cmd)
+                return fd
+            except BaseException:
+                release_slot(fd)
+                raise
+
+        if not opened_any:
+            raise SystemExit(f"agent-run: no usable lock files in {SLOT_ROOT}")
         if no_wait or (deadline is not None and time.monotonic() >= deadline):
             return None
-        time.sleep(0.2)
+        if not announced:
+            print(f"agent-run: waiting for a slot ({slots}/{slots} busy)...", file=sys.stderr, flush=True)
+            announced = True
+        time.sleep(0.15)
 
 
 def terminate_group(pgid: int, grace: float, proc: subprocess.Popen | None = None) -> None:
@@ -172,19 +219,44 @@ def print_status() -> int:
     if not SLOT_ROOT.exists():
         print("active slots: 0")
         return 0
-    locks = sorted(p for p in SLOT_ROOT.iterdir() if p.is_dir() and p.name.endswith(".lock"))
-    if not locks:
+    active: list[str] = []
+    for entry in sorted(SLOT_ROOT.iterdir()):
+        if not entry.name.startswith("slot-") or not entry.name.endswith(".lock"):
+            continue
+        try:
+            fd = os.open(entry, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                owner = read_owner(fd)
+                active.append(
+                    f"  {entry.name}: alive pid={owner.get('pid', '?')} started={owner.get('started', '?')} cmd={owner.get('cmd', '?')}"
+                )
+        finally:
+            os.close(fd)
+    if not active:
         print("active slots: 0")
         return 0
-    for lock in locks:
-        owner = read_owner(lock) or {}
-        pid = int(owner.get("pid", 0))
-        state = "alive" if pid_alive(pid) else "STALE"
-        print(f"  {lock.name}: {state} pid={pid} started={owner.get('started', '?')} cmd={owner.get('cmd', '?')}")
+    for line in active:
+        print(line)
     return 0
 
 
+def parse_timeout(raw: str) -> float:
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid timeout: {raw!r}") from exc
+    if math.isnan(val) or math.isinf(val):
+        raise argparse.ArgumentTypeError(f"timeout must be finite: {raw!r}")
+    return val
+
+
 def main() -> int:
+    default_timeout_raw = os.environ.get("AGENT_RUN_TIMEOUT") or "1800"
     parser = argparse.ArgumentParser(
         prog="agent-run",
         description="Run a heavy command with a concurrency slot, timeout, and process-group cleanup.",
@@ -197,26 +269,24 @@ def main() -> int:
     )
     parser.add_argument(
         "--timeout",
-        type=float,
-        default=float(os.environ.get("AGENT_RUN_TIMEOUT", "1800")),
-        help="Timeout in seconds (default: 1800; 0 disables)",
+        type=parse_timeout,
+        default=None,
+        help="Timeout in seconds (default: AGENT_RUN_TIMEOUT or 1800; <= 0 disables)",
     )
-    parser.add_argument("--grace", type=float, default=5.0, help="Seconds between SIGTERM and SIGKILL (default: 5)")
-    parser.add_argument("--wait-timeout", type=float, default=0.0, help="Max seconds to wait for a slot (0 = forever)")
+    parser.add_argument("--grace", type=parse_timeout, default=5.0, help="Seconds between SIGTERM and SIGKILL (default: 5)")
+    parser.add_argument("--wait-timeout", type=parse_timeout, default=0.0, help="Max seconds to wait for a slot (0 = forever)")
     parser.add_argument("--no-wait", action="store_true", help="Exit 75 immediately if all slots are busy")
     parser.add_argument("--status", action="store_true", help="Show active lock slots and exit")
-    parser.add_argument("--reap", action="store_true", help="Remove stale lock slots for dead PIDs and exit")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with -- if needed)")
     args = parser.parse_args()
 
     if args.status:
         return print_status()
-    if args.reap:
-        reaped = reap_stale()
-        print(f"reaped {len(reaped)} stale slot(s)")
-        for item in reaped:
-            print(f"  {item}")
-        return 0
+
+    try:
+        timeout_val = parse_timeout(default_timeout_raw) if args.timeout is None else args.timeout
+    except argparse.ArgumentTypeError as exc:
+        parser.error(f"AGENT_RUN_TIMEOUT: {exc}")
 
     cmd = list(args.command)
     if cmd and cmd[0] == "--":
@@ -228,17 +298,24 @@ def main() -> int:
     if slots < 1:
         parser.error("--slots must be >= 1")
 
-    slot_dir = acquire_slot(slots, cmd, args.wait_timeout, args.no_wait)
-    if slot_dir is None:
+    lock_fd = acquire_slot(slots, cmd, args.wait_timeout, args.no_wait)
+    if lock_fd is None:
         print(f"agent-run: all {slots} slot(s) busy", file=sys.stderr)
         return 75
 
     proc: subprocess.Popen | None = None
+    released = False
+
+    def cleanup_slot() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            release_slot(lock_fd)
 
     def handle_signal(signum: int, _frame: object) -> None:
-        if proc is not None and proc.poll() is None:
-            terminate_group(proc.pid, args.grace, proc)
-        shutil.rmtree(slot_dir, ignore_errors=True)
+        if proc is not None:
+            terminate_group(proc.pid, max(0.0, args.grace), proc)
+        cleanup_slot()
         sys.exit(128 + signum)
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -247,17 +324,17 @@ def main() -> int:
     try:
         proc = subprocess.Popen(cmd, start_new_session=True)
         try:
-            timeout = None if args.timeout <= 0 else args.timeout
+            timeout = None if timeout_val <= 0 else timeout_val
             rc = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            print(f"agent-run: timed out after {args.timeout:g}s, terminating process group {proc.pid}", file=sys.stderr)
-            terminate_group(proc.pid, args.grace, proc)
+            print(f"agent-run: timed out after {timeout_val:g}s, terminating process group {proc.pid}", file=sys.stderr)
+            terminate_group(proc.pid, max(0.0, args.grace), proc)
             return 124
         # Reap any lingering descendant still in the session/process group after leader exits.
-        terminate_group(proc.pid, min(args.grace, 2.0), proc)
-        return rc
+        terminate_group(proc.pid, min(max(0.0, args.grace), 2.0), proc)
+        return 128 + abs(rc) if rc < 0 else rc
     finally:
-        shutil.rmtree(slot_dir, ignore_errors=True)
+        cleanup_slot()
 
 
 if __name__ == "__main__":

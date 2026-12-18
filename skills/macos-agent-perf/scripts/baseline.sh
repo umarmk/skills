@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Read-only, sudo-free macOS performance baseline snapshot.
+# Non-destructive, sudo-free macOS performance baseline snapshot
+# (no explicit disk writes; $SHELL -i runs the user's rc files).
 # Usage: baseline.sh [--caches] [git_repo_path ...]
 
 set -euo pipefail
+
+command -v python3 >/dev/null 2>&1 || {
+  echo "$(basename "$0"): python3 is required (install Xcode Command Line Tools: xcode-select --install)" >&2
+  exit 1
+}
 
 INCLUDE_CACHES=0
 REPOS=()
@@ -11,7 +17,7 @@ for arg in "$@"; do
     --caches) INCLUDE_CACHES=1 ;;
     -h|--help)
       echo "Usage: $(basename "$0") [--caches] [git_repo_path ...]"
-      echo "Read-only macOS performance snapshot for before/after scorecards."
+      echo "Non-destructive macOS performance snapshot for before/after scorecards."
       echo "  --caches   Also measure package/build/AI caches, agent logs, and Xcode runtimes (slower)."
       exit 0
       ;;
@@ -75,7 +81,8 @@ iostat -d -w 1 -c 3 disk0 2>/dev/null || true
 
 section "NVME SMART"
 if command -v smartctl >/dev/null 2>&1; then
-  smartctl -H -A disk0 2>/dev/null | grep -iE 'overall-health|temperature:|available spare:|percentage used:|data units|power on hours:|unsafe shutdowns:|media and data|error information' || echo "smartctl returned no NVMe fields (may need sudo)"
+  smart_out=$(smartctl -H -A disk0 2>/dev/null || true)
+  printf '%s\n' "$smart_out" | grep -iE 'overall-health|temperature:|available spare:|percentage used:|data units|power on hours:|unsafe shutdowns:|media and data|error information' || echo "smartctl returned no NVMe fields (may need sudo)"
 else
   echo "smartctl not installed (brew install smartmontools)"
 fi
@@ -90,9 +97,11 @@ for vm in \
   "$HOME/.rd"; do
   if [ -e "$vm" ]; then
     found_vm=1
-    actual=$(du -sh "$vm" 2>/dev/null | awk '{print $1}')
+    actual=$({ du -sh "$vm" 2>/dev/null || true; } | awk '{print $1}')
+    actual="${actual:-unreadable}"
     if [ -f "$vm" ]; then
-      logical=$(ls -lh "$vm" 2>/dev/null | awk '{print $5}')
+      logical=$({ ls -lh "$vm" 2>/dev/null || true; } | awk '{print $5}')
+      logical="${logical:-unreadable}"
       printf 'actual=%s  logical=%s  %s\n' "$actual" "$logical" "$vm"
     else
       printf 'actual=%s  (dir)  %s\n' "$actual" "$vm"
@@ -104,16 +113,16 @@ done
 section "STARTUP & BACKGROUND SERVICES"
 for d in "$HOME/Library/LaunchAgents" "/Library/LaunchAgents" "/Library/LaunchDaemons"; do
   if [ -d "$d" ]; then
-    c=$(find "$d" -maxdepth 1 -name '*.plist' 2>/dev/null | wc -l | tr -d ' ')
-    printf '%s: %s plist(s)\n' "$d" "$c"
+    c=$({ find "$d" -maxdepth 1 -name '*.plist' 2>/dev/null || true; } | wc -l | tr -d ' ')
+    printf '%s: %s plist(s)\n' "$d" "${c:-0}"
   fi
 done
 if [ -d "$HOME/Library/LaunchAgents" ]; then
-  find "$HOME/Library/LaunchAgents" -maxdepth 1 -name '*.plist' -exec basename {} \; 2>/dev/null | sort | awk 'NR<=25 {print "  " $0}'
+  { find "$HOME/Library/LaunchAgents" -maxdepth 1 -name '*.plist' -exec basename {} \; 2>/dev/null || true; } | sort | awk 'NR<=25 {print "  " $0}'
 fi
 if command -v brew >/dev/null 2>&1; then
   echo "--- brew services (non-none) ---"
-  brew services list 2>/dev/null | awk 'NR==1 || $2 != "none"' || true
+  { HOMEBREW_NO_AUTO_UPDATE=1 brew services list 2>/dev/null || true; } | awk 'NR==1 || $2 != "none"'
 fi
 
 section "LOCAL AI RUNTIMES"
@@ -238,8 +247,8 @@ for store in \
   "$HOME/.local/share/opencode/worktree"; do
   if [ -d "$store" ]; then
     found_store=1
-    count=$(find "$store" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
-    printf '%s: %s\n' "$store" "$count"
+    count=$({ find "$store" -mindepth 1 -maxdepth 1 2>/dev/null || true; } | wc -l | tr -d ' ')
+    printf '%s: %s\n' "$store" "${count:-0}"
   fi
 done
 [ "$found_store" -eq 1 ] || echo "none found"
@@ -261,19 +270,26 @@ for repo in sys.argv[1:]:
     if not os.path.isdir(repo):
         print(f"{repo}: not a directory")
         continue
-    wt = subprocess.run(["git", "-C", repo, "worktree", "list", "--porcelain"], capture_output=True, text=True)
+    wt = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", repo, "worktree", "list", "--porcelain"], capture_output=True, text=True)
     if wt.returncode != 0:
         print(f"{repo}: not a git repo")
         continue
     wt_count = sum(1 for line in wt.stdout.splitlines() if line.startswith("worktree "))
     uc = subprocess.run(["git", "-C", repo, "config", "--get", "core.untrackedCache"], capture_output=True, text=True).stdout.strip() or "unset"
     samples = []
+    timed_out = False
     for _ in range(5):
         t0 = time.perf_counter()
-        subprocess.run(["git", "-C", repo, "status", "--short"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+        try:
+            subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", repo, "status", "--short"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            samples.append(15000.0)
+            continue
         samples.append((time.perf_counter() - t0) * 1000.0)
     warn = " [NOTE: under Desktop/Documents/iCloud — check sync]" if (repo + os.sep).startswith(icloud_prefixes) else ""
-    print(f"{os.path.basename(repo)}: git_status_median={statistics.median(samples):.1f}ms worktrees={wt_count} untrackedCache={uc} ({repo}){warn}")
+    to_note = " [timeout]" if timed_out else ""
+    print(f"{os.path.basename(repo)}: git_status_median={statistics.median(samples):.1f}ms worktrees={wt_count} untrackedCache={uc} ({repo}){to_note}{warn}")
 PY
 fi
 
@@ -323,3 +339,5 @@ if [ "$INCLUDE_CACHES" -eq 1 ]; then
     echo "xcrun not installed"
   fi
 fi
+
+printf '\n=== END ===\n'

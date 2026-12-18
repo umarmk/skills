@@ -7,6 +7,7 @@ Use when a container runtime (Docker Desktop, OrbStack, Colima, Podman, or Ranch
 Record every running container (plus stopped containers with `always` or `unless-stopped`) and its guest image architecture to the rollback log (bash- and zsh-safe; substitute `podman` if using Podman):
 
 ```bash
+: "${LOG:?set LOG first}"
 {
   echo "=== RUNNING ==="
   running=$(docker ps -q)
@@ -52,7 +53,7 @@ Back up the runtime config before editing. Aim for roughly half of host cores fo
    - **Redis / Valkey:** Check oversized `appendonly.aof` (run `BGREWRITEAOF` or disable persistence for disposable dev caches).
    - **Elasticsearch / OpenSearch / Loki:** Set index lifecycle/retention TTLs and explicit JVM heap limits (`ES_JAVA_OPTS=-Xms512m -Xmx512m`).
 3. **Sparse `core` dumps:** `docker system df -v` reports *logical* bytes. Inspect huge volumes with `du -sh` vs. `ls -lh` inside a throwaway container — a `150+ GB` logical volume may be a `~1 GiB` sparse ELF core dump.
-4. **Local Compose overrides (keeping tracked repos clean):** Put `restart: "no"`, log rotation, per-service `mem_limit` (summing below the VM cap), `stop_grace_period: 2m` for slow workers, and pinned `linux/arm64` digests in an untracked `compose.override.yaml` and register it in `.git/info/exclude` (so `git clean -fd` keeps it; normalize permissions to `0644`).
+4. **Local Compose overrides (keeping tracked repos clean):** Put `restart: "no"`, log rotation, per-service `mem_limit` (summing below the VM cap), `stop_grace_period: 2m` for slow workers, and — **only on Apple Silicon (`[ "$(uname -m)" = "arm64" ]`)** — pinned `linux/arm64` digests in an untracked `compose.override.yaml` and register it in `.git/info/exclude` (so `git clean -fd` keeps it; normalize permissions to `0644`).
    - **Precedence caveat:** `compose.override.yaml` overrides a tracked `docker-compose.override.yml`; Compose prints a warning and ignores the tracked override, so carry forward any required port bindings and inform the user.
    - **Exit `137` caveat:** Some workers print shutdown messages yet hang until `SIGKILL` (exit `137`) at `stop_grace_period`. Inspect `docker inspect --format '{{.State.OOMKilled}}'` before treating exit `137` as an OOM crash.
 
@@ -60,8 +61,8 @@ Back up the runtime config before editing. Aim for roughly half of host cores fo
 
 Local ClickHouse stacks commonly accumulate tens or hundreds of GiB in diagnostic `system.*_log` tables for a few MiB of actual application traces.
 
-1. Snapshot exact row counts for every application table/view (e.g., `default.*`) and schema hash + key counts for any companion DB.
-2. Truncate only diagnostic `system.*_log` tables (for tables exceeding ClickHouse's 50 GB drop guard, pass a **statement-scoped** `SETTINGS max_table_size_to_drop=<bytes_above_table_size>` rather than raising it globally) and clear oversized server logs.
+1. **Verify the target is local** and run queries via `docker exec` into the local ClickHouse container (never against a port-forwarded remote host). Snapshot exact row counts for every application table/view (e.g., `default.*`) and schema hash + key counts for any companion DB.
+2. With explicit Phase 2 approval, truncate only diagnostic `system.*_log` tables (for tables exceeding ClickHouse's 50 GB drop guard, pass a **statement-scoped** `SETTINGS max_table_size_to_drop=<bytes_above_table_size>` rather than raising it globally) and clear oversized server logs.
 3. Mount a read-only leash (`clickhouse-system-logs.xml` → `/etc/clickhouse-server/config.d/z-system-logs.xml:ro`, also listed in `.git/info/exclude`):
 
 ```xml
