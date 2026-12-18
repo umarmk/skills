@@ -1,6 +1,6 @@
 # skills
 
-Reusable [Agent Skills](https://skills.sh/) for Claude Code, Codex, Antigravity, Cursor, and other compatible coding agents.
+Reusable [Agent Skills](https://skills.sh/) for Claude Code, Codex, Cursor, Windsurf, OpenCode, Antigravity, Zed, and other compatible coding agents.
 
 ## Install
 
@@ -20,21 +20,21 @@ npx skills add umarmk/skills@macos-agent-perf -g
 
 ### [`macos-agent-perf`](skills/macos-agent-perf/SKILL.md)
 
-Phased macOS performance audit, recovery, and permanent guardrails for machines running parallel coding agents, containers, and unified-memory workloads (3D/Blender, local LLMs).
+Stack-agnostic, phased macOS performance audit, recovery, and guardrail workflow for machines running parallel coding agents, containers, and unified-memory workloads (3D/video, local LLMs, ML). It adapts to the host's actual stack (shell, languages, container runtime, and agent harnesses) and loads only the relevant reference guides on demand.
 
 **How it runs:**
 
 | Phase | Mode | What it does |
 |---|---|---|
-| **0 — Baseline & triage** | Read-only | Runs [`baseline.sh`](skills/macos-agent-perf/scripts/baseline.sh) to capture CPU, memory, swap, disk, inodes, I/O, power, NVMe SMART wear, container VM disks, shell latency, and `git status` median. Ranks active *bleed* ahead of cold bloat. |
-| **1 — Stop the bleed** | Non-destructive | Captures volatile daemon diagnostics *before* reboot (e.g., `fseventsd` leak/spin), logs rollback state outside `/tmp`, disables unwanted container auto-starts, stops verified orphans, and prompts a reboot if a daemon still pins RAM/swap. |
-| **2 — Reclaim & leash** | Safe, reversible | Fixes root causes without touching tracked repo files or live DBs: prunes build/package caches, lazy-loads slow `nvm` startup, enables repo-local `core.untrackedCache`, drops Spotlight markers, moves emulated `linux/amd64` containers to `arm64`, and leashes runaway ClickHouse/observability logs with TTLs and memory caps. |
-| **3 — Deep sweep & guardrails** | Opt-in gate | Removes only explicitly approved old tagged images, dangling/test-only volumes, `clean+merged` git worktrees (keeping every dirty, unmerged, and primary checkout + branch), old simulator runtimes/installers, and duplicate browser MCPs. Installs [`agent-run`](skills/macos-agent-perf/scripts/agent-run) to meter full suites/builds with a 30-minute timeout and process-group reaper. |
+| **0 — Baseline & triage** | Read-only | Detects your stack and runs [`baseline.sh`](skills/macos-agent-perf/scripts/baseline.sh) to capture CPU, memory, swap, disk, inodes, APFS local snapshots, I/O, power, NVMe SMART wear, LaunchAgents/`brew services`, local LLM runtimes, grouped process-family & LSP/browser-worker RSS, container VM disks, shell latency, and `git status` median. Ranks active *bleed* ahead of cold bloat. |
+| **1 — Stop the bleed** | Non-destructive | Captures volatile daemon diagnostics *before* reboot, logs rollback state outside `/tmp`, disables unwanted container auto-starts, stops verified orphans (zombie LSPs, headless browsers, test/DB workers, pinned local LLMs), and prompts a reboot if a daemon still pins RAM/swap. |
+| **2 — Reclaim & leash** | Safe, reversible | Fixes root causes without touching tracked repo files or live DBs: prunes package/build caches (Python, JS/TS, Rust, Go, JVM, Homebrew, CocoaPods), profiles and trims slow `zsh`/`fish`/`bash` startup, enables repo-local `core.untrackedCache`, drops Spotlight markers on discovered code roots, tunes container runtimes (Docker Desktop, OrbStack, Colima, Podman, Rancher Desktop), moves emulated `linux/amd64` containers to `arm64`, and caps uncapped container/DB/observability logs. |
+| **3 — Deep sweep & guardrails** | Opt-in gate | Removes or disables only explicitly approved old tagged images, dangling/test-only volumes, `clean+merged` git worktrees (keeping every dirty, unmerged, and primary checkout + branch), LaunchAgents/`brew services`, APFS local snapshots, old simulator runtimes/Xcode archives/installers/model caches/agent logs, and duplicate MCPs. Optionally installs [`agent-run`](skills/macos-agent-perf/scripts/agent-run) with language-appropriate worker caps. |
 | **4 — Final scorecard** | Read-only | Re-runs [`baseline.sh`](skills/macos-agent-perf/scripts/baseline.sh), prints a Start → Now scorecard, translates gains into plain terms, separates measured deltas from estimates and hardware ceilings, and gives exact rollback/manual follow-up steps. |
 
 #### Bundled scripts
 
-- [`scripts/baseline.sh`](skills/macos-agent-perf/scripts/baseline.sh) — Read-only, `sudo`-free macOS snapshot (`--caches` adds package cache sizes and Xcode simulator runtimes; pass repo paths to benchmark `git status` and count worktrees).
+- [`scripts/baseline.sh`](skills/macos-agent-perf/scripts/baseline.sh) — Read-only, `sudo`-free macOS snapshot (`--caches` adds package/build/AI caches, agent session logs, and Xcode simulator runtimes; pass repo paths to benchmark `git status`, count worktrees, and flag potential iCloud-synced paths).
 - [`scripts/agent-run`](skills/macos-agent-perf/scripts/agent-run) — Dependency-free Python 3 wrapper for heavy local commands. Auto-scales concurrent slots to Apple Silicon P-cores (`hw.perflevel0.physicalcpu`) and AC/battery state, enforces a timeout (default 30 min), and terminates the entire child process group (`SIGTERM` → `SIGKILL`) so cancelled agents never leave orphaned test workers behind.
 
 #### Real-world example (anonymized)

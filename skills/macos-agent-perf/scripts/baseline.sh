@@ -12,7 +12,7 @@ for arg in "$@"; do
     -h|--help)
       echo "Usage: $(basename "$0") [--caches] [git_repo_path ...]"
       echo "Read-only macOS performance snapshot for before/after scorecards."
-      echo "  --caches   Also measure package manager caches and Xcode simulator runtimes (slower)."
+      echo "  --caches   Also measure package/build/AI caches, agent logs, and Xcode runtimes (slower)."
       exit 0
       ;;
     *) REPOS+=("$arg") ;;
@@ -51,7 +51,7 @@ PY
 pmset -g therm 2>/dev/null | grep -iE 'warning|level|limit' || true
 
 section "CPU & MEMORY"
-top -l 2 -n 0 -s 1 2>/dev/null | awk '/^Processes:/{n++} n==2' | head -n 10 || true
+top -l 2 -n 0 -s 1 2>/dev/null | awk '/^Processes:/{n++} n==2' | awk 'NR<=10' || true
 sysctl vm.swapusage 2>/dev/null || true
 memory_pressure 2>/dev/null | tail -n 3 || true
 
@@ -60,6 +60,15 @@ DATA_VOL="/System/Volumes/Data"
 [ -d "$DATA_VOL" ] || DATA_VOL="/"
 df -h "$DATA_VOL"
 df -i "$DATA_VOL"
+
+section "APFS LOCAL SNAPSHOTS"
+all_snaps=$(tmutil listlocalsnapshots / 2>/dev/null | grep -E '^com\.apple\.' || true)
+tm_snaps=$(printf '%s\n' "$all_snaps" | grep '^com\.apple\.TimeMachine\.' || true)
+os_snaps=$(printf '%s\n' "$all_snaps" | grep '^com\.apple\.os\.update' || true)
+tm_count=$([ -n "$tm_snaps" ] && printf '%s\n' "$tm_snaps" | wc -l | tr -d ' ' || echo 0)
+os_count=$([ -n "$os_snaps" ] && printf '%s\n' "$os_snaps" | wc -l | tr -d ' ' || echo 0)
+printf 'time_machine: %s  os_update: %s (leave os_update untouched)\n' "$tm_count" "$os_count"
+[ -n "$tm_snaps" ] && printf '%s\n' "$tm_snaps" | awk 'NR<=10' || true
 
 section "DISK I/O (row 1 = since-boot avg, rows 2-3 = live 1s)"
 iostat -d -w 1 -c 3 disk0 2>/dev/null || true
@@ -92,8 +101,103 @@ for vm in \
 done
 [ "$found_vm" -eq 1 ] || echo "none found"
 
+section "STARTUP & BACKGROUND SERVICES"
+for d in "$HOME/Library/LaunchAgents" "/Library/LaunchAgents" "/Library/LaunchDaemons"; do
+  if [ -d "$d" ]; then
+    c=$(find "$d" -maxdepth 1 -name '*.plist' 2>/dev/null | wc -l | tr -d ' ')
+    printf '%s: %s plist(s)\n' "$d" "$c"
+  fi
+done
+if [ -d "$HOME/Library/LaunchAgents" ]; then
+  find "$HOME/Library/LaunchAgents" -maxdepth 1 -name '*.plist' -exec basename {} \; 2>/dev/null | sort | awk 'NR<=25 {print "  " $0}'
+fi
+if command -v brew >/dev/null 2>&1; then
+  echo "--- brew services (non-none) ---"
+  brew services list 2>/dev/null | awk 'NR==1 || $2 != "none"' || true
+fi
+
+section "LOCAL AI RUNTIMES"
+if command -v ollama >/dev/null 2>&1 && pgrep -x ollama >/dev/null 2>&1; then
+  python3 - <<'PY'
+import subprocess
+try:
+    out = subprocess.check_output(["ollama", "ps"], text=True, stderr=subprocess.STDOUT, timeout=3)
+    print(out.strip() or "ollama: running, no loaded models")
+except Exception as exc:
+    print(f"ollama ps unavailable: {exc}")
+PY
+else
+  echo "ollama: not running"
+fi
+
 section "KEY DAEMONS & SUSPECT PROCESSES (RSS in KiB)"
-ps -axo pid,ppid,%cpu,%mem,rss,etime,time,comm | awk 'NR==1 || tolower($0) ~ /(fseventsd|mds_stores|mds$|backupd|softwareupdated|mobileassetd|oahd|docker|virtualization|orbstack|colima|limactl|qemu|pytest|vitest|jest|postgres|redis|clickhouse|playwright|chrome-devtools|browser-use|ollama|llama)/' || true
+ps -axo pid,ppid,%cpu,%mem,rss,etime,time,comm | awk 'NR==1 || tolower($0) ~ /(fseventsd|mds_stores|\/mds$|backupd|softwareupdated|mobileassetd|updatebrain|\/oahd$|\/bird$|\/cloudd$|fileproviderd|photoanalysisd|mediaanalysisd|kernel_task|windowserver|coreaudiod|docker|virtualization|orbstack|colima|limactl|qemu|rancher|chrome-headless|chromedriver|chromium|rust-analyzer|clangd|gopls|postgres|mysqld|mariadbd|mongod|redis|clickhouse|elasticsearch|opensearch|ollama|llama-server|lm studio)/' || true
+
+section "LSP / TEST / BROWSER WORKER COUNTS (non-zero, RSS summed in MiB)"
+python3 - <<'PY'
+import os, re, subprocess
+patterns = [
+    ("tsserver", r"tsserver"),
+    ("pyright/basedpyright", r"basedpyright|pyright-langserver"),
+    ("rust-analyzer", r"rust-analyzer"),
+    ("clangd", r"\bclangd\b"),
+    ("gopls", r"\bgopls\b"),
+    ("jdtls", r"jdtls"),
+    ("eslint_d", r"eslint_d"),
+    ("pytest", r"\bpytest\b"),
+    ("vitest", r"\bvitest\b"),
+    ("jest", r"\bjest\b"),
+    ("playwright", r"playwright"),
+    ("chrome-headless/chromium", r"chrome-headless-shell|chromedriver|ms-playwright/.*/chrom"),
+    ("crashpad_handler", r"crashpad_handler"),
+    ("mcp-server", r"chrome-devtools-mcp|browser-use|@modelcontextprotocol"),
+]
+compiled = [(name, re.compile(pat, re.I)) for name, pat in patterns]
+stats = {name: [0, 0] for name, _ in patterns}
+my_pid = str(os.getpid())
+out = subprocess.check_output(["ps", "-axo", "pid,rss,args"], text=True, stderr=subprocess.DEVNULL)
+for line in out.splitlines()[1:]:
+    parts = line.strip().split(None, 2)
+    if len(parts) < 3 or parts[0] == my_pid:
+        continue
+    pid, rss_s, args = parts
+    try:
+        rss = int(rss_s)
+    except ValueError:
+        continue
+    for name, rx in compiled:
+        if rx.search(args):
+            stats[name][0] += 1
+            stats[name][1] += rss
+            break
+found = False
+for name, (cnt, kib) in sorted(stats.items(), key=lambda kv: kv[1][1], reverse=True):
+    if cnt:
+        found = True
+        print(f"  {name}: count={cnt} total_rss={kib/1024:.1f} MiB")
+if not found:
+    print("  none")
+PY
+
+section "TOP 12 PROCESS FAMILIES BY TOTAL RSS"
+python3 - <<'PY'
+import collections, os, subprocess
+totals = collections.defaultdict(lambda: [0, 0])
+out = subprocess.check_output(["ps", "-axo", "rss,comm"], text=True, stderr=subprocess.DEVNULL)
+for line in out.splitlines()[1:]:
+    parts = line.strip().split(None, 1)
+    if len(parts) < 2:
+        continue
+    try:
+        rss = int(parts[0])
+    except ValueError:
+        continue
+    name = os.path.basename(parts[1].strip())
+    totals[name][0] += 1
+    totals[name][1] += rss
+for name, (cnt, kib) in sorted(totals.items(), key=lambda kv: kv[1][1], reverse=True)[:12]:
+    print(f"  {kib/1024:8.1f} MiB  (x{cnt:<3d})  {name}")
+PY
 
 section "TOP 10 CPU (RSS in KiB)"
 ps -axo pid,%cpu,%mem,rss,etime,comm -r | awk 'NR<=11'
@@ -124,20 +228,36 @@ for label, args in (("interactive", [shell, "-i", "-c", "exit"]), ("non_interact
 PY
 
 section "AGENT WORKTREE STORES (top-level entry counts)"
-for store in "$HOME/.codex/worktrees" "$HOME/.claude/worktrees" "$HOME/.t3/worktrees"; do
+found_store=0
+for store in \
+  "$HOME/.codex/worktrees" \
+  "$HOME/.claude/worktrees" \
+  "$HOME/.cursor/worktrees" \
+  "$HOME/.t3/worktrees" \
+  "$HOME/.windsurf/worktrees" \
+  "$HOME/.local/share/opencode/worktree"; do
   if [ -d "$store" ]; then
+    found_store=1
     count=$(find "$store" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
     printf '%s: %s\n' "$store" "$count"
   fi
 done
+[ "$found_store" -eq 1 ] || echo "none found"
 
 if [ "${#REPOS[@]}" -gt 0 ]; then
   section "REPOS (git status 5-run median & worktree count)"
   python3 - "${REPOS[@]}" <<'PY'
 import os, statistics, subprocess, sys, time
 
+home = os.path.expanduser("~")
+icloud_prefixes = (
+    os.path.join(home, "Library", "Mobile Documents") + os.sep,
+    os.path.join(home, "Desktop") + os.sep,
+    os.path.join(home, "Documents") + os.sep,
+)
+
 for repo in sys.argv[1:]:
-    repo = os.path.expanduser(repo)
+    repo = os.path.realpath(os.path.expanduser(repo))
     if not os.path.isdir(repo):
         print(f"{repo}: not a directory")
         continue
@@ -152,23 +272,42 @@ for repo in sys.argv[1:]:
         t0 = time.perf_counter()
         subprocess.run(["git", "-C", repo, "status", "--short"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
         samples.append((time.perf_counter() - t0) * 1000.0)
-    print(f"{os.path.basename(repo)}: git_status_median={statistics.median(samples):.1f}ms worktrees={wt_count} untrackedCache={uc} ({repo})")
+    warn = " [NOTE: under Desktop/Documents/iCloud — check sync]" if (repo + os.sep).startswith(icloud_prefixes) else ""
+    print(f"{os.path.basename(repo)}: git_status_median={statistics.median(samples):.1f}ms worktrees={wt_count} untrackedCache={uc} ({repo}){warn}")
 PY
 fi
 
 if [ "$INCLUDE_CACHES" -eq 1 ]; then
-  section "PACKAGE CACHES & HOME NODE"
+  section "PACKAGE, BUILD, AI CACHES & AGENT LOGS"
   for path in \
     "$HOME/Library/Caches/uv" \
+    "$HOME/Library/Caches/pip" \
+    "$HOME/Library/Caches/pypoetry" \
     "$HOME/.npm" \
     "$HOME/Library/pnpm" \
     "$HOME/Library/Caches/Yarn" \
+    "$HOME/.bun/install/cache" \
     "$HOME/Library/Caches/Homebrew" \
-    "$HOME/Library/Caches/pip" \
     "$HOME/.cargo/registry" \
+    "$HOME/.cargo/git" \
     "$HOME/Library/Caches/go-build" \
+    "$HOME/.cache/go-build" \
+    "$HOME/go/pkg/mod" \
+    "$HOME/.gradle/caches" \
+    "$HOME/.m2/repository" \
     "$HOME/Library/Caches/CocoaPods" \
+    "$HOME/Library/Caches/org.swift.swiftpm" \
     "$HOME/Library/Developer/Xcode/DerivedData" \
+    "$HOME/Library/Developer/Xcode/Archives" \
+    "$HOME/Library/Developer/Xcode/iOS DeviceSupport" \
+    "$HOME/Library/Caches/ms-playwright" \
+    "$HOME/Library/Caches/Cypress" \
+    "$HOME/.cache/huggingface" \
+    "$HOME/.ollama/models" \
+    "$HOME/.lmstudio/models" \
+    "$HOME/.claude/projects" \
+    "$HOME/.codex/sessions" \
+    "$HOME/.local/share/opencode" \
     "$HOME/node_modules"; do
     if [ -e "$path" ]; then
       du -sh "$path" 2>/dev/null || true
