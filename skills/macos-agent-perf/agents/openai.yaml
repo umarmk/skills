@@ -1,0 +1,3 @@
+interface:
+  display_name: "macOS Agent Perf"
+  short_description: "Audit, recover, and harden macOS for parallel agents"
